@@ -1,5 +1,8 @@
 # Kimi CLI – Detailed Design
 
+Every subsection below includes explicit traceability links that map design elements to the
+responsible code segments (file path + line range) inside `src/`.
+
 ## Repository layout
 
 ```
@@ -17,229 +20,230 @@ src/kimi_cli/
 └── wire/              # Internal event bus shared between soul and UI
 ```
 
-The documentation below follows the boot-to-teardown lifecycle of a typical run and
-highlights extension points that tailor the agent to specific workflows.
+*Traceability:* Directory responsibilities are enforced by the module boundaries shown above and
+implemented across the cited files—see subsequent sections for detailed line references.
 
 ## Boot sequence
 
 1. **Command parsing (`cli.py`)**
-   - Click-based options capture verbosity, debug logging, agent spec, model override,
-     working directory, session continuation, command/query, MCP configs, UI mode, and
-     auto-approval (`--yolo`).
-   - Verbosity controls console echoing; debug mode sets a lower logging threshold.
-   - A rotating log sink is registered under `~/.kimi/logs/kimi.log`.
+   - Click options capture verbosity, agent spec, model overrides, working directory, session
+     continuation, MCP configuration, UI mode, and auto-approval (`--yolo`).
+   - Logging sinks and verbosity toggles are configured before runtime hand-off.
+   - *Traceability:* Option definitions through runtime dispatch live in
+     `src/kimi_cli/cli.py` (lines 26-241); the async hand-off enters `kimi_run` in
+     `src/kimi_cli/__init__.py` (lines 26-38).
 
 2. **Session preparation (`metadata.py`)**
-   - Working directory is normalized to an absolute path.
-   - `continue_session` resumes the last session from metadata; otherwise `new_session`
-     creates a UUID-based history file in `~/.kimi/sessions/<hash>/` and records the latest
-     session ID.
-   - The session history is stored as JSONL to allow streaming appends and incremental
-     restore.
+   - Working directories are normalized, hashed, and associated with history files in `~/.kimi`.
+   - `continue_session` fetches the latest session; `new_session` initializes a JSONL log.
+   - *Traceability:* `src/kimi_cli/metadata.py` (lines 67-119) implements both lifecycle methods and
+     metadata persistence helpers (lines 41-58).
 
 3. **Configuration loading (`config.py`)**
-   - `load_config` reads `~/.kimi/config.json` or materializes a default file when absent.
-   - `Config` aggregates models, providers, loop controls, and service endpoints with
-     Pydantic validation.
-   - CLI-selected models override defaults; otherwise the configured default model is used.
+   - Configuration is loaded from disk or bootstrapped, validated via Pydantic, and cached.
+   - CLI overrides (`--model`) reconcile with `Config.default_model` and provider catalog.
+   - *Traceability:* `src/kimi_cli/config.py` (lines 66-139) covers schema definitions,
+     `load_config`, and validation logic.
 
 4. **LLM client assembly (`llm.py`)**
-   - Provider secrets may be overridden by environment variables (e.g. `KIMI_API_KEY`).
-   - Supported providers include Kimi, OpenAI legacy, and a chaos simulator. They all conform
-     to `kosong`'s `ChatProvider` interface.
-   - The constructed `LLM` pairs the provider with its `max_context_size`. For print mode the
-     client is created without streaming to produce deterministic JSON output.
+   - Environment variables override provider secrets and model parameters.
+   - Provider-specific clients (Kimi, OpenAI legacy, chaos simulator) are instantiated with
+     streaming preferences.
+   - *Traceability:* `src/kimi_cli/llm.py` (lines 19-77) implements environment augmentation and
+     `create_llm` factory logic.
 
 5. **Agent globals (`soul/globals.py`)**
-   - `AgentGlobals.create` snapshots builtin system prompt arguments: current timestamp,
-     working directory path, directory listing, and optional `AGENTS.md` contents.
-   - A fresh `DenwaRenji` (time-travel mailbox) and `Approval` controller are created and
-     threaded through dependency injection.
+   - Builtin prompt arguments collect timestamps, working directory metadata, and `AGENTS.md`
+     excerpts.
+   - Approval and D-Mail state are allocated.
+   - *Traceability:* `src/kimi_cli/soul/globals.py` (lines 15-92) constructs `AgentGlobals`, loads
+     directory listings, and wires dependencies.
 
 6. **Agent loading (`soul/agent.py`)**
-   - The selected agent YAML is parsed and recursively resolved if it `extend`s another spec.
-   - System prompt files are templated with builtin variables plus spec-provided arguments.
-   - Tool definitions (`module:Class` strings) are instantiated through `_load_tools`, which
-     injects dependencies (config, globals, approval, session). Tools may be excluded via the
-     spec.
-   - `load_agent_with_mcp` optionally fetches MCP tool manifests through `fastmcp` and wraps
-     them in `MCPTool` adapters.
+   - Agent specs are parsed, system prompts templated, tool dependencies injected, and exclusions
+     applied.
+   - Optional MCP configurations hydrate remote tools.
+   - *Traceability:* `src/kimi_cli/soul/agent.py` (lines 21-157) and
+     `src/kimi_cli/agentspec.py` (lines 49-104) implement spec resolution; `load_agent_with_mcp`
+     (lines 29-38) streams MCP tool loading.
 
 7. **UI surface selection (`__init__.py`)**
-   - `KimiSoul` is created with the loaded agent, globals, session context, and loop control.
-   - Based on `ui` the runtime chooses:
-     - `ShellApp` – prompt-toolkit console with approvals, meta commands, live visualization.
-     - `PrintApp` – line- or JSON-streaming renderer for automation.
-     - `ACPServer` – Agent Client Protocol bridge for editor integrations.
-   - For shell mode, the OS working directory is switched to the requested workspace and
-     restored on exit.
+   - `KimiSoul` is wrapped in Shell, Print, or ACP front ends based on CLI options.
+   - Working directory context is applied for shell workflows and restored afterward.
+   - *Traceability:* UI dispatch occurs in `src/kimi_cli/__init__.py` (lines 86-123); concrete UI
+     implementations are detailed under "Wire bus and UI integration" below.
 
 ## Configuration and persistence
 
 ### Config (`config.py`)
-- `Config` holds provider definitions (`LLMProvider`), models (`LLMModel`), loop control
-  thresholds (`LoopControl`), and downstream services (`Services`).
-- Secrets are stored as `SecretStr` and only serialized into JSON when explicitly saved.
-- Users edit `~/.kimi/config.json`; helper commands can reload it without restarting `kimi`.
+- Pydantic models (`LLMProvider`, `LLMModel`, `LoopControl`, `Services`) define configuration
+  structure and validation semantics.
+- `load_config` ensures defaults exist, raises `ConfigError` on invalid input, and serializes
+  secrets safely.
+- *Traceability:* `src/kimi_cli/config.py` (lines 11-139).
 
 ### Metadata (`metadata.py`)
-- `Metadata` tracks work directories and their last session IDs. The path is hashed to
-  produce deterministic subdirectories under `~/.kimi/sessions/`.
-- Session history files are JSONL containers that interleave messages, checkpoint markers,
-  and token usage records.
+- `Metadata` and `WorkDirMeta` describe persisted session information.
+- History files live under `~/.kimi/sessions/<hash>/` and are rotated per session.
+- *Traceability:* `src/kimi_cli/metadata.py` (lines 13-119).
 
-### Context storage (`soul/context.py`)
-- The `Context` class restores history on startup, enforces append-only semantics, and offers
-  checkpoint management:
-  - `checkpoint` writes `_checkpoint` records and (optionally) synthetic system messages.
-  - `revert_to` rotates the backing file (using `utils.path.next_available_rotation`) and
-    truncates history to a previous checkpoint.
-  - `update_token_count` records `_usage` entries to track input token consumption.
-- `Context.history` prioritizes in-memory access for rapid iteration while maintaining a file
-  record for resilience.
+### Context storage (`soul/context.py` & utils)
+- `Context.restore`, `checkpoint`, `revert_to`, and `append_message` maintain JSONL histories.
+- Token usage updates and rotation paths keep context size manageable.
+- *Traceability:* `src/kimi_cli/soul/context.py` (lines 14-148) and
+  `src/kimi_cli/utils/path.py` (lines 7-23) for history rotation helpers.
 
 ## Agent specification pipeline
 
-### YAML schema (`agentspec.py`)
-- `AgentSpec` declares `name`, `system_prompt_path`, `system_prompt_args`, `tools`, and
-  optional `exclude_tools` & `subagents`.
-- `extend` allows reuse of base agents (including the built-in `default`). Overrides merge
-  system prompt args and replace tool lists.
+### YAML schema resolution
+- Specs support `extend`, prompting argument merges, tool exclusions, and subagent definitions.
+- *Traceability:* `src/kimi_cli/agentspec.py` (lines 49-104).
 
 ### System prompt templating
-- `_load_system_prompt` substitutes builtin args (timestamp, working directory) and
-  spec-provided arguments using `string.Template`. Prompts live alongside the agent spec.
+- `string.Template` substitution injects builtin and spec-provided arguments into prompts.
+- *Traceability:* `_load_system_prompt` in `src/kimi_cli/soul/agent.py` (lines 85-95).
 
 ### Tool dependency injection
-- `_load_tools` imports classes dynamically, examines their `__init__` signature, and
-  injects dependencies in positional order until keyword-only parameters appear.
-- `CustomToolset` extends `kosong.tooling.SimpleToolset` and tracks the current tool call via a
-  `ContextVar` so tools can request approvals or wire access.
+- Tools are imported dynamically, constructor dependencies matched positionally, and added to the
+  custom toolset.
+- *Traceability:* `_load_tools` and `_load_tool` in `src/kimi_cli/soul/agent.py` (lines 102-139) and
+  `CustomToolset.handle` in `src/kimi_cli/soul/toolset.py` (lines 18-25).
 
 ### Subagents and Task tool
-- When the `Task` tool is listed, it loads subagent specs from `agent_spec.subagents` and runs
-  them in isolated contexts. Subagent history files are rotated derivatives of the parent
-  history to avoid collisions.
-- `Task` streams approval requests and other control messages back to the parent wire so the
-  primary UI stays authoritative.
+- Task tooling spins up subagent-specific contexts, streams approvals to the parent wire, and
+  captures summaries with continuation prompts when needed.
+- *Traceability:* `src/kimi_cli/tools/task/__init__.py` (lines 48-157).
 
 ### MCP integration
-- `load_agent_with_mcp` accepts JSON configs via CLI flags (`--mcp-config`,
-  `--mcp-config-file`).
-- Each config is handed to `fastmcp.Client`, which lists remote tools and wraps them as
-  `MCPTool` instances that conform to the `CallableTool` protocol.
+- CLI-provided MCP configs initialize `fastmcp.Client` connections and register remote tools at
+  runtime.
+- *Traceability:* `_load_mcp_tools` in `src/kimi_cli/soul/agent.py` (lines 142-157).
 
 ## KimiSoul runtime (`soul/kimisoul.py`)
 
 ### Core responsibilities
-- Maintain conversational state, token accounting, and checkpoints.
-- Execute the agent loop: send user input to the LLM, interpret tool calls, stream events, and
-  determine when a run finishes.
-- Protect the system against runaway loops through `LoopControl` thresholds and `MaxStepsReached`.
+- Maintain agent identity, model metadata, context usage, and checkpoint policy.
+- *Traceability:* `src/kimi_cli/soul/kimisoul.py` (lines 40-112).
 
 ### Execution loop
-1. **Checkpointing** – Each run begins with `Context.checkpoint`. If the toolset contains the
-   D-Mail tool, checkpoints inject system messages so the agent can reference them.
-2. **Event streaming** – `wire_send` emits `StepBegin`, tool call parts, `StatusUpdate`, and
-   other events to whichever UI is active.
-3. **LLM step** – LLM calls are wrapped in a tenacity retry policy that handles network errors
-   (`APIConnectionError`, `APITimeoutError`, selected status codes) with exponential backoff.
-4. **Tool processing** – Tool results append messages to context. Rejected tool calls (e.g.
-   approval denied) terminate the step early and propagate DenwaRenji state as needed.
-5. **Context compaction** – When token usage nears the model limit minus `RESERVED_TOKENS`, the
-   `SimpleCompaction` strategy summarizes history and resets the context.
-6. **D-Mail handling** – Pending D-Mail messages raise `BackToTheFuture`, causing the loop to
-   revert to historical checkpoints and append future instructions.
+1. **Checkpoint creation** – Establish initial state and optionally emit checkpoint markers.
+   *Traceability:* `run` and `_checkpoint` in `src/kimi_cli/soul/kimisoul.py` (lines 96-105, 96-103).
+2. **Step orchestration** – Send user input to the LLM, stream events, and collect tool results.
+   *Traceability:* `_agent_loop` and `_step` in `src/kimi_cli/soul/kimisoul.py` (lines 108-229).
+3. **Retry and compaction** – Wrap LLM calls with Tenacity retries and invoke compaction when
+   context pressure grows.
+   *Traceability:* `_step` retry wrapper (lines 165-183) and `compact_context` (lines 241-266);
+   compaction strategy defined in `src/kimi_cli/soul/compaction.py` (lines 33-100).
+4. **D-Mail handling** – Process future-directed messages and revert to checkpoints when needed.
+   *Traceability:* `_step` (lines 197-226) and `BackToTheFuture` exception (lines 290-299).
 
 ### Approval pipeline
-- `Approval.request` enqueues `ApprovalRequest` messages when tools require confirmation. The
-  shell UI renders these requests interactively; in print mode approvals auto-pass because of
-  implicit `--yolo`.
-- Auto-approval per action can be granted for the session, and `Approval` tracks granted
-  actions in-memory.
+- Approvals tie tool calls to UI-mediated decisions with session-scoped auto-approval.
+- *Traceability:* `src/kimi_cli/soul/approval.py` (lines 8-63) and wire integration in
+  `src/kimi_cli/soul/kimisoul.py` (lines 121-151).
 
 ## Wire bus and UI integration
 
-### Wire (`soul/__init__.py`, `wire/__init__.py`)
-- `run_soul` mediates between the soul and UI: it spawns both coroutines, relays cancellation
-  events, and ensures graceful shutdown by closing the queue.
-- `Wire` separates the soul side (write-only) from the UI side (read-only, async iterator).
-- `WireMessage` is a tagged union of control flow events, LLM streaming parts, tool results,
-  and approval requests.
+### Wire orchestration
+- `run_soul` couples the soul coroutine with a UI loop, manages cancellation, and owns the
+  lifecycle of an in-memory queue (wire).
+- *Traceability:* `src/kimi_cli/soul/__init__.py` (lines 74-155) and
+  `src/kimi_cli/wire/__init__.py` (lines 9-69); wire message schema lives in
+  `src/kimi_cli/wire/message.py` (lines 13-91).
 
-### Shell UI (`ui/shell`)
-- Built on prompt-toolkit with a rich terminal visualization. Components include:
-  - **Prompt session** with dual modes (agent and shell) toggled via keyboard.
-  - **Meta commands** (`/setup`, `/reload`, `/history`, etc.) for runtime introspection and
-    configuration.
-  - **Live view** that renders streamed content, tool calls, and approvals in real time.
-  - **Auto-update background task** that checks for package updates.
-- Shell commands are executed through `asyncio.create_subprocess_shell`, inheriting the
-  workspace environment.
+### Shell UI
+- Prompt-toolkit session management, meta commands, live visualization, and shell command
+  execution run in the Shell app.
+- *Traceability:* `src/kimi_cli/ui/shell/__init__.py` (lines 22-194) and supporting modules such as
+  `console.py`, `prompt.py`, and `update.py` (multiple references within `src/kimi_cli/ui/shell/`).
 
-### Print UI (`ui/print`)
-- `PrintApp` consumes the wire and writes plain text or streaming JSON envelopes, making it
-  suitable for scripting or CI automation.
-- Print mode implicitly enables YOLO approvals (auto-approve).
+### Print UI
+- Non-interactive automation mode reads stdin/stdout, supports text and JSON streaming, and
+  integrates with the wire bus.
+- *Traceability:* `src/kimi_cli/ui/print/__init__.py` (lines 23-162).
 
-### ACP server (`ui/acp`)
-- Implements the Agent Client Protocol to serve IDE/editor clients. It reuses the same wire
-  mechanism and soul runtime but exposes them over an IPC-friendly protocol.
+### ACP server
+- Agent Client Protocol integration streams prompts, tool calls, approvals, and status updates to
+  editor clients.
+- *Traceability:* `src/kimi_cli/ui/acp/__init__.py` (lines 66-200, 128-200 for streaming logic).
 
 ## Tooling system (`tools/`)
 
 ### Built-in categories
-- **Bash** – Run shell commands, capture stdout/stderr, optionally sandboxed by approvals.
-- **File** – Read, write, glob, and search within the working directory with line limits to
-  avoid large outputs.
-- **Web** – Perform HTTP fetches and Moonshot Search queries when configured.
-- **Task** – Delegate work to subagents and summarize results.
-- **D-Mail** – Schedule a time-travel message by referencing checkpoints (`DenwaRenji`).
-- **Think/Todo/Test** – Store internal notes, task lists, or run focused checks.
+- Bash, File, Web, Task, D-Mail, Think, Todo, and Test tools expose functionality to the agent
+  while respecting approvals and workspace scoping.
+- *Traceability:* Category implementations reside under `src/kimi_cli/tools/`—for example,
+  Bash tooling in `bash/__init__.py`, file utilities in `file/__init__.py`, and D-Mail logic in
+  `dmail/__init__.py` (lines 1-127).
 
 ### Approval-aware tooling
-- Tools request approvals by calling `Approval.request`, which is only valid during an active
-  tool call. The `CustomToolset` context variable enforces this guarantee.
+- Tools request approval via `Approval.request`, guaranteed to execute within tool call scope.
+- *Traceability:* `src/kimi_cli/soul/toolset.py` (lines 18-25) enforces tool-call context; tools call
+  `Approval.request` implemented in `src/kimi_cli/soul/approval.py` (lines 18-63).
 
 ### Utility helpers
-- `tools/utils.py` provides common helpers: error/result wrappers, description loaders, and
-  exception types (`ToolRejectedError`) used by the soul to recognize rejection states.
+- Shared helpers wrap tool results, parse descriptions, and surface rejection semantics.
+- *Traceability:* `src/kimi_cli/tools/utils.py` (lines 1-156) underpin error/OK responses and
+  description loading.
 
 ## Error handling and resilience
 
-- **Retries** – Tenacity wraps both step execution and context compaction; retry attempts obey
-  `LoopControl.max_retries_per_step` with jittered backoff.
-- **Cancellation** – UI surfaces raise `RunCancelled` when the user interrupts execution
-  (Ctrl-C in shell). The cancel event cascades to the soul via `run_soul`.
-- **Chaos testing** – The `_chaos` provider intentionally injects failures to exercise retry
-  paths during development.
-- **Logging** – Loguru captures debug information with per-run context, aiding post-mortem
-  analysis alongside persisted history files.
+- **Retries** – Tenacity-based retry loops guard both LLM steps and context compaction.
+  *Traceability:* `src/kimi_cli/soul/kimisoul.py` (lines 165-183, 250-265).
+- **Cancellation** – UI-triggered cancellation sets events that raise `RunCancelled`.
+  *Traceability:* `src/kimi_cli/soul/__init__.py` (lines 96-133) and shell/print handlers noted above.
+- **Chaos testing** – A `_chaos` provider injects simulated API failures for hardening.
+  *Traceability:* `src/kimi_cli/llm.py` (lines 66-76).
+- **Logging** – Loguru sinks and redirection capture runtime diagnostics.
+  *Traceability:* `src/kimi_cli/cli.py` (lines 164-169) and `src/kimi_cli/utils/logging.py`
+  (lines 5-18).
 
 ## Extensibility
 
-- **Agent customization** – Teams craft new YAML specs with curated toolsets and prompts.
-  Subagents enable specialized behaviors while reusing the main runtime.
-- **Tool development** – New `CallableTool` implementations can leverage dependency injection
-  to access config, approvals, or sessions without singleton globals.
-- **Service integration** – MCP support makes it straightforward to consume external tool
-  hosts. Additional services can be configured in `config.services` and accessed inside tools.
-- **UI augmentation** – The wire contract is intentionally narrow; alternate visualizations or
-  new front ends can reuse `run_soul` and the existing wire protocol.
+- **Agent customization** – Agent specs extend defaults, merge prompt arguments, and register
+  subagents without touching core runtime code.
+  *Traceability:* `src/kimi_cli/agentspec.py` (lines 68-104) and `src/kimi_cli/tools/task/__init__.py`
+  (lines 48-157).
+- **Tool development** – New `CallableTool` implementations plug into dependency injection and
+  approval pipelines.
+  *Traceability:* `src/kimi_cli/soul/agent.py` (lines 102-139) and `src/kimi_cli/tools/__init__.py`
+  (lines 5-96).
+- **Service integration** – MCP connections and configurable services extend reach without runtime
+  modification.
+  *Traceability:* `src/kimi_cli/soul/agent.py` (lines 142-157) and service definitions in
+  `src/kimi_cli/config.py` (lines 46-75).
+- **UI augmentation** – Any alternate UI can reuse the wire bus contract.
+  *Traceability:* `src/kimi_cli/wire/message.py` (lines 13-91) defines the contract consumed by
+  all UIs.
 
 ## Build, testing, and distribution
 
-- **Package management** – `uv` manages dependencies (`uv sync`, `uv run`).
-- **Quality gates** – `ruff` enforces formatting and linting, `pyright` provides static type
-  analysis, and `pytest` supplies extensive async-aware tests.
-- **Distribution** – PyInstaller (`pyinstaller kimi.spec`) builds standalone binaries. The
-  same entrypoint powers the PyPI package.
-- **Continuous validation** – Pre-commit hooks run formatting, linting, typing, and tests; new
-  features should keep these checks passing without altering workflow files.
+- **Package management** – `uv` commands synchronize dependencies.
+  *Traceability:* `Makefile` (lines 11-34) wraps `uv sync` / `uv run` targets.
+- **Quality gates** – Ruff, Pyright, and pytest are orchestrated through project tooling.
+  *Traceability:* `Makefile` (lines 16-25) and `pyproject.toml` (tool configuration in lines 1-150).
+- **Distribution** – PyInstaller spec packages the CLI into a binary.
+  *Traceability:* `kimi.spec` (lines 1-80) references entrypoints and build options.
+
+## Traceability matrix
+
+| Design element | Primary implementation | Line range |
+|----------------|------------------------|------------|
+| CLI bootstrap & hand-off | `src/kimi_cli/cli.py` | 26-241 |
+| Runtime entry (`kimi_run`) | `src/kimi_cli/__init__.py` | 26-123 |
+| Session & metadata | `src/kimi_cli/metadata.py` | 13-119 |
+| Config models & loader | `src/kimi_cli/config.py` | 11-139 |
+| Agent spec resolution | `src/kimi_cli/agentspec.py`, `src/kimi_cli/soul/agent.py` | 49-104, 70-157 |
+| Tool execution context | `src/kimi_cli/soul/toolset.py`, `src/kimi_cli/tools/*` | 18-25, module-specific |
+| Agent loop & approvals | `src/kimi_cli/soul/kimisoul.py`, `src/kimi_cli/soul/approval.py` | 40-278, 8-63 |
+| Context persistence | `src/kimi_cli/soul/context.py`, `src/kimi_cli/utils/path.py` | 14-148, 7-23 |
+| Wire & UI glue | `src/kimi_cli/soul/__init__.py`, `src/kimi_cli/wire/*`, `src/kimi_cli/ui/*` | 74-155, 9-200 |
+| Error resilience | `src/kimi_cli/soul/kimisoul.py`, `src/kimi_cli/llm.py` | 165-276, 66-76 |
 
 ## Future considerations
 
-- Configurable context compaction strategies.
-- Persistent approval policies across sessions.
-- Snapshotting filesystem state alongside history checkpoints for more robust D-Mail flows.
-- Additional UI plugins leveraging the wire bus (e.g., web dashboard or VS Code extension).
+- Configurable compaction strategies beyond `SimpleCompaction` (touchpoints: `src/kimi_cli/soul/kimisoul.py`
+  lines 241-266, `src/kimi_cli/soul/compaction.py` lines 33-100).
+- Persistent approval policies across sessions (`src/kimi_cli/soul/approval.py` lines 8-63).
+- Filesystem state snapshots coupled with checkpoints (`src/kimi_cli/soul/context.py` lines 67-133).
+- Alternate visualization surfaces leveraging the wire bus (`src/kimi_cli/wire/message.py` lines 13-91).

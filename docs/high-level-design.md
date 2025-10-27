@@ -2,22 +2,25 @@
 
 ## Purpose
 
-Kimi CLI is an asynchronous command-line agent that helps developers automate and reason
-about software projects. The application orchestrates a configurable large-language-model
-(LLM), a modular toolset, and multiple user interfaces to provide an interactive
-"AI-in-your-terminal" experience. The design balances interactivity, extensibility, and
-safety so that teams can tailor Kimi CLI to their workflows while keeping tool execution
-observable and auditable.
+Kimi CLI is an asynchronous command-line agent that orchestrates a configurable
+large-language-model (LLM), a modular toolset, and multiple user interfaces to help developers
+reason about and automate work within a project directory. The CLI surfaces the runtime defined
+in `src/kimi_cli/cli.py` (lines 26-241) and `src/kimi_cli/__init__.py` (lines 26-125), while the
+main agent loop lives in `src/kimi_cli/soul/kimisoul.py` (lines 40-278), providing traceable hooks
+from design intent to implementation.
 
 ## System Context
 
-- **Primary user** – a developer running `kimi` inside a project workspace.
-- **External services** – LLM providers (Kimi, OpenAI legacy, chaos simulator), optional MCP
-  tool servers, Moonshot Search, and any HTTPS endpoints the tools interact with.
-- **Local resources** – the file system of the active working directory, the user configuration
-  directory `~/.kimi`, and the local shell environment for executing commands.
-- **Execution surfaces** – interactive shell, print/automation mode, and the Agent Client
-  Protocol (ACP) server for editors.
+- **Primary user** – a developer running `kimi` inside a project workspace. *Traceability:*
+  `src/kimi_cli/cli.py` (lines 26-119) parses options that scope the workspace and session.
+- **External services** – LLM providers, MCP tool servers, and Moonshot Search. *Traceability:*
+  provider selection and augmentation are in `src/kimi_cli/__init__.py` (lines 41-71) and
+  `src/kimi_cli/llm.py` (lines 19-77).
+- **Local resources** – configuration and history persisted under `~/.kimi`. *Traceability:*
+  `src/kimi_cli/config.py` (lines 87-139) and `src/kimi_cli/metadata.py` (lines 13-119).
+- **Execution surfaces** – shell, print, and ACP user interfaces. *Traceability:* shell logic in
+  `src/kimi_cli/ui/shell/__init__.py` (lines 22-194), print mode in `src/kimi_cli/ui/print/__init__.py`
+  (lines 23-162), and ACP server in `src/kimi_cli/ui/acp/__init__.py` (lines 66-200).
 
 ```mermaid
 flowchart LR
@@ -34,73 +37,101 @@ flowchart LR
 ## Primary Components
 
 ### CLI entrypoint
-`kimi_cli/cli.py` exposes the Click-based command with flags for agent specification,
-LLM selection, working directory, session control, MCP configuration, UI mode, and approval
-behavior. It loads configuration, prepares session metadata, and launches the async runtime.
+`kimi_cli/cli.py` exposes the Click command, loads configuration, prepares sessions, and invokes
+`kimi_run`. *Traceability:* option declarations and validation live in `src/kimi_cli/cli.py`
+(lines 26-230); the asynchronous hand-off to the runtime is in `src/kimi_cli/__init__.py`
+(lines 26-125).
 
 ### Configuration & metadata store
-`~/.kimi` persists configuration (`config.json`), metadata about work directories and their
-sessions (`kimi.json`), and streamed history files per session. These files are managed by
-`kimi_cli.config` and `kimi_cli.metadata`.
+`~/.kimi/config.json` and `~/.kimi/kimi.json` hold persisted configuration and session metadata.
+*Traceability:* configuration models and `load_config` are implemented in `src/kimi_cli/config.py`
+(lines 11-139); session lifecycle helpers `new_session`/`continue_session` are in
+`src/kimi_cli/metadata.py` (lines 67-119).
 
 ### Agent runtime (KimiSoul)
-`kimi_cli.soul.kimisoul` drives the main agent loop. It maintains conversational context,
-coordinates LLM calls, dispatches tool invocations, enforces approvals, handles retries,
-and emits progress events over the internal wire bus.
+`KimiSoul` owns the agent loop, approvals, retries, and context compaction. *Traceability:*
+`soul/kimisoul.py` (lines 40-278) defines the runtime; utility orchestration helpers live in
+`src/kimi_cli/soul/__init__.py` (lines 74-155).
 
 ### Toolset
-`kimi_cli.tools` packages callable tools for shell execution, file I/O, web access,
-subagent delegation, time-travel messaging (D-Mail), todo management, and more. Tools are
-loaded from the agent spec, support dependency injection, and can be extended via MCP.
+Tools execute workspace actions, web calls, and subagent delegation. *Traceability:* agent tool
+loading is handled in `src/kimi_cli/soul/agent.py` (lines 70-157); the tool invocation context is
+set up in `src/kimi_cli/soul/toolset.py` (lines 18-25); representative tool logic (e.g., Task
+delegation) resides in `src/kimi_cli/tools/task/__init__.py` (lines 48-157).
 
 ### User interfaces
-`kimi_cli.ui` provides three front ends:
-- **Shell** – a prompt-toolkit interface with live visualization, meta commands, shell mode,
-  and approval dialogs.
-- **Print** – non-interactive streaming suitable for scripting or JSON pipelines.
-- **ACP** – an Agent Client Protocol server for editor integrations.
+Shell, print, and ACP front ends visualize the wire bus from the soul. *Traceability:* shell loop
+and meta-commands are in `src/kimi_cli/ui/shell/__init__.py` (lines 22-194); print mode streaming
+is in `src/kimi_cli/ui/print/__init__.py` (lines 46-162); ACP streaming is in
+`src/kimi_cli/ui/acp/__init__.py` (lines 128-200).
 
 ### Persistence & observability
-Conversation history is checkpointed to JSONL files so runs can be resumed or rolled back.
-The runtime streams rich events (step lifecycle, compaction, tool calls, approvals) to the UI,
-and Loguru-based logging writes rotating files under `~/.kimi/logs`.
+Conversation history is checkpointed to JSONL and logs are written with Loguru. *Traceability:*
+context persistence logic appears in `src/kimi_cli/soul/context.py` (lines 14-148); logging setup
+relies on `src/kimi_cli/utils/logging.py` (lines 5-18) and the CLI logger sink configuration in
+`src/kimi_cli/cli.py` (lines 164-169).
 
 ## Runtime at a Glance
 
-1. **Startup** – The CLI parses flags, resolves paths, loads configuration, and either
-   resumes or creates a session tied to the working directory.
-2. **Environment preparation** – Provider credentials are augmented with environment
-   variables, and a compatible LLM client is instantiated (streaming for interactive UIs).
-3. **Agent construction** – The selected agent spec is parsed, system prompts are templated
-   with builtin context, and a `CustomToolset` is built with injected dependencies and
-   optional MCP tools.
-4. **UI launch** – `KimiSoul` is wrapped in the requested UI surface (`ShellApp`, `PrintApp`,
-   or `ACPServer`).
-5. **Interactive loop** – User input is appended to the context, the soul orchestrates LLM
-   steps, tools act on the workspace, approvals are requested if needed, and results stream
-   back to the UI.
-6. **Persistence** – Each run updates the JSONL history, token usage markers, checkpoints,
-   and metadata so later invocations can continue where the user left off.
+1. **Startup** – Parse CLI flags, resolve paths, and create or resume sessions.
+   *Traceability:* `src/kimi_cli/cli.py` (lines 171-229) and `src/kimi_cli/metadata.py` (lines 67-119).
+2. **Environment preparation** – Merge provider credentials with environment variables and build
+   an LLM client.
+   *Traceability:* `src/kimi_cli/__init__.py` (lines 43-84) and `src/kimi_cli/llm.py` (lines 19-77).
+3. **Agent construction** – Resolve agent specs, template system prompts, and compose the toolset.
+   *Traceability:* `src/kimi_cli/agentspec.py` (lines 49-104) and `src/kimi_cli/soul/agent.py`
+   (lines 70-158).
+4. **UI launch** – Wrap `KimiSoul` in Shell, Print, or ACP apps.
+   *Traceability:* UI selection occurs in `src/kimi_cli/__init__.py` (lines 86-123) with concrete
+   UI implementations referenced above.
+5. **Interactive loop** – Append user input, step the LLM, invoke tools, request approvals, and
+   stream updates over the wire.
+   *Traceability:* `src/kimi_cli/soul/kimisoul.py` (lines 96-228) and `src/kimi_cli/soul/approval.py`
+   (lines 8-63).
+6. **Persistence** – Checkpoint history, track usage, and update metadata for continuation.
+   *Traceability:* `src/kimi_cli/soul/context.py` (lines 67-148) and `src/kimi_cli/metadata.py`
+   (lines 67-119).
 
 ## Extension and Customization
 
-- **Agent specs** – YAML files declare system prompts, builtin arguments, tools, exclusions,
-  and optional subagents. Specs can extend other specs for reuse.
-- **Tools** – New tools can be added as `CallableTool` implementations and referenced from
-  agent specs. MCP allows bridging external tool hosts using the shared protocol.
-- **UI modes** – Developers can script Kimi CLI in print mode or embed it through the ACP
-  server. The shell UI exposes meta commands to reload config, inspect context, or approve
-  actions interactively.
-- **Configuration** – Teams can manage multiple models/providers, tweak loop controls, and
-  configure external services through `config.json`.
+- **Agent specs** – YAML files extend and override prompts, tools, and subagents.
+  *Traceability:* `src/kimi_cli/agentspec.py` (lines 68-104).
+- **Tools** – New tools are registered via the CustomToolset.
+  *Traceability:* `src/kimi_cli/soul/toolset.py` (lines 18-25) and `src/kimi_cli/tools/__init__.py`
+  (lines 5-96).
+- **UI modes** – Shell meta-commands, print piping, and ACP integration reuse the same wire bus.
+  *Traceability:* `src/kimi_cli/ui/shell/__init__.py` (lines 101-194),
+  `src/kimi_cli/ui/print/__init__.py` (lines 46-162), and `src/kimi_cli/ui/acp/__init__.py`
+  (lines 128-200).
+- **Configuration** – Providers, models, and services are edited in `config.json` and validated on
+  load.
+  *Traceability:* `src/kimi_cli/config.py` (lines 66-139).
 
 ## Quality Attributes
 
-- **Responsiveness** – Async I/O (aiofiles, asyncio subprocesses, streaming LLM APIs)
-  keeps the UI responsive while tools run.
-- **Safety** – Approval gating, per-tool descriptions, and session history provide audit
-  trails and an opportunity to block unintended actions.
-- **Resilience** – Token compaction, step-level retries with exponential backoff, and
-  optional chaos testing providers help the agent recover from transient errors.
-- **Extensibility** – Agent specs, MCP tool ingestion, and modular UIs allow teams to adapt
-  Kimi CLI without modifying the core runtime.
+- **Responsiveness** – Async I/O keeps the UI responsive.
+  *Traceability:* `src/kimi_cli/soul/kimisoul.py` (lines 118-228) and
+  `src/kimi_cli/ui/shell/__init__.py` (lines 76-193).
+- **Safety** – Approval gating and history logging create auditability.
+  *Traceability:* `src/kimi_cli/soul/approval.py` (lines 18-63) and `src/kimi_cli/soul/context.py`
+  (lines 67-148).
+- **Resilience** – Retries and compaction protect long-running sessions.
+  *Traceability:* `src/kimi_cli/soul/kimisoul.py` (lines 165-276) and
+  `src/kimi_cli/soul/compaction.py` (lines 12-156).
+- **Extensibility** – Modular specs, tools, and UIs compose without core changes.
+  *Traceability:* `src/kimi_cli/agentspec.py` (lines 68-104),
+  `src/kimi_cli/soul/agent.py` (lines 70-158), and `src/kimi_cli/ui/acp/__init__.py`
+  (lines 128-200).
+
+## Traceability Snapshot
+
+| Design area | Primary implementation | Key line ranges |
+|-------------|------------------------|-----------------|
+| CLI orchestration | `src/kimi_cli/cli.py` | 26-241 |
+| Runtime orchestration (`kimi_run`) | `src/kimi_cli/__init__.py` | 26-125 |
+| Agent loop | `src/kimi_cli/soul/kimisoul.py` | 40-278 |
+| Context persistence | `src/kimi_cli/soul/context.py` | 14-148 |
+| Configuration & metadata | `src/kimi_cli/config.py`, `src/kimi_cli/metadata.py` | 11-139, 67-119 |
+| Tool loading | `src/kimi_cli/soul/agent.py`, `src/kimi_cli/soul/toolset.py` | 70-158, 18-25 |
+| UI surfaces | `src/kimi_cli/ui/shell/__init__.py`, `src/kimi_cli/ui/print/__init__.py`, `src/kimi_cli/ui/acp/__init__.py` | 22-194, 23-162, 66-200 |
+| Approval & safety | `src/kimi_cli/soul/approval.py`, `src/kimi_cli/tools/task/__init__.py` | 8-63, 48-157 |
